@@ -5,6 +5,9 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.IO;
 using System.Windows.Shapes;
+using System.Windows.Media.Animation;
+using System.Linq;
+using System.Collections.Generic;
 using ChessChallenge.API;
 
 namespace ChessAnalyzer;
@@ -20,6 +23,13 @@ public partial class MainWindow : Window
     private Button? _selectedButton = null;
     private Brush? _originalBackground = null;
     private string _lastTopMoveStr = "";
+
+    // Biến cho tính năng mới
+    private bool _isAnimating = false;
+    private List<Square> _currentLegalMoveHints = new List<Square>();
+    
+    // Đếm số lần phân tích để hủy các kết quả async đã cũ
+    private int _analyzeCounter = 0;
 
     public MainWindow()
     {
@@ -83,6 +93,8 @@ public partial class MainWindow : Window
     // Logic Click Chuột Đi Quân (Two-click mechanism)
     private void BoardButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_isAnimating) return; // Không cho click khi đang animate
+
         if (sender is not Button clickedButton) return;
         if (clickedButton.Tag is not Square clickedSquare) return;
 
@@ -100,11 +112,24 @@ public partial class MainWindow : Window
 
                 // Highlight nền nút để báo hiệu đang chọn
                 clickedButton.Background = Brushes.Yellow; 
+
+                // Lấy danh sách Hint
+                _currentLegalMoveHints.Clear();
+                Move[] legalMoves = _board.GetLegalMoves();
+                foreach (var m in legalMoves) {
+                    if (m.StartSquare.Index == _selectedSquare.Value.Index) {
+                        _currentLegalMoveHints.Add(m.TargetSquare);
+                    }
+                }
+                UpdateOverlays();
             }
         }
         // Click 2: Chọn ô đích
         else
         {
+            _currentLegalMoveHints.Clear();
+            UpdateOverlays();
+
             // Trả lại màu nền cũ cho ô đã chọn
             if (_selectedButton != null)
             {
@@ -131,9 +156,9 @@ public partial class MainWindow : Window
 
             if (isValidMove)
             {
-                _board.MakeMove(moveToMake);
-                UpdateBoardVisuals();
-                AnalyzeCurrentPosition(); // Cập nhật Giao diện & Kết nối Engine
+                AnimateAndMakeMove(moveToMake, () => {
+                    AnalyzeCurrentPosition(); // Cập nhật Giao diện & Kết nối Engine
+                });
             }
 
             // Reset trạng thái sau khi đã click lần 2 (dù hợp lệ hay không)
@@ -141,6 +166,58 @@ public partial class MainWindow : Window
             _selectedButton = null;
             _originalBackground = null;
         }
+    }
+
+    private void AnimateAndMakeMove(Move move, Action onCompleted)
+    {
+        _isAnimating = true;
+
+        Piece piece = _board.GetPiece(move.StartSquare);
+        string colorStr = piece.IsWhite ? "w" : "b";
+        string typeStr = piece.PieceType switch {
+            PieceType.Pawn => "p", PieceType.Knight => "n", PieceType.Bishop => "b",
+            PieceType.Rook => "r", PieceType.Queen => "q", PieceType.King => "k", _ => ""
+        };
+        string path = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "Pieces", $"{colorStr}{typeStr}.png");
+        
+        double cellWidth = 480.0 / 8;
+        double cellHeight = 480.0 / 8;
+        
+        Point startP = new Point(move.StartSquare.File * cellWidth, (7 - move.StartSquare.Rank) * cellHeight);
+        Point endP = new Point(move.TargetSquare.File * cellWidth, (7 - move.TargetSquare.Rank) * cellHeight);
+        
+        Image animImg = new Image { Width = cellWidth, Height = cellHeight };
+        if (System.IO.File.Exists(path)) animImg.Source = new BitmapImage(new Uri(path, UriKind.Absolute));
+        
+        Canvas.SetLeft(animImg, startP.X);
+        Canvas.SetTop(animImg, startP.Y);
+        Canvas.SetZIndex(animImg, 100);
+        OverlayCanvas.Children.Add(animImg);
+        
+        // Hide source piece temporary
+        foreach (UIElement child in ChessBoardGrid.Children) {
+            if (child is Button btn && btn.Tag is Square sq && sq.Index == move.StartSquare.Index) {
+                if (btn.Content is Grid g) {
+                    var img = g.Children.OfType<Image>().FirstOrDefault();
+                    if (img != null) img.Opacity = 0;
+                }
+                break;
+            }
+        }
+
+        DoubleAnimation animX = new DoubleAnimation { To = endP.X, Duration = TimeSpan.FromSeconds(0.15), EasingFunction = new QuadraticEase() };
+        DoubleAnimation animY = new DoubleAnimation { To = endP.Y, Duration = TimeSpan.FromSeconds(0.15), EasingFunction = new QuadraticEase() };
+        
+        animY.Completed += (s, ev) => {
+            OverlayCanvas.Children.Remove(animImg);
+            _board.MakeMove(move);
+            UpdateBoardVisuals();
+            _isAnimating = false;
+            onCompleted?.Invoke();
+        };
+        
+        animImg.BeginAnimation(Canvas.LeftProperty, animX);
+        animImg.BeginAnimation(Canvas.TopProperty, animY);
     }
 
     // Cập nhật Giao diện hiển thị quân cờ
@@ -219,34 +296,84 @@ public partial class MainWindow : Window
         }
     }
 
-    // Kết nối Engine lấy đánh giá
     private async void AnalyzeCurrentPosition()
     {
         if (_stockfish == null) return;
 
-        TxtCoachAdvice.Text = "Đang phân tích nước đi...";
+        CoachAdvicePanel.Children.Clear();
+        CoachAdvicePanel.Children.Add(new TextBlock { Text = "Đang phân tích nước đi...", Foreground = Brushes.Gray });
 
         string fen = _board.GetFenString();
         
+        int currentCounter = ++_analyzeCounter;
+
         // Gọi Stockfish (cho phép nghĩ 1 giây rưỡi, tìm 3 nước đi tốt nhất)
         var result = await _stockfish.SendPositionAndGetBestMoveAsync(fen, searchTimeMs: 1500, maxMoves: 3);
+
+        // Nếu trong lúc chờ Stockfish mà người dùng đã đi cờ (counter tăng), ta bỏ qua kết quả cũ
+        if (currentCounter != _analyzeCounter) return;
 
         UpdateEvalBar(result.Evaluation);
 
         _lastTopMoveStr = result.BestMove;
         UpdateOverlays();
 
-        StringBuilder advice = new StringBuilder();
-        foreach (var move in result.TopMoves)
+        CoachAdvicePanel.Children.Clear();
+
+        if (result.TopMoves.Count == 0)
         {
-            // Lấy giải thích từ Coach Engine
-            string explanation = _coachEngine.GetMoveExplanation(_board, move.Move);
-            
-            advice.AppendLine($"► Top {move.Rank}: {move.Move} ({move.Evaluation}) - {explanation}");
-            advice.AppendLine(); // Dòng trống cho dễ đọc
+            CoachAdvicePanel.Children.Add(new TextBlock { Text = "Không có gợi ý.", Foreground = Brushes.Gray });
         }
-        
-        TxtCoachAdvice.Text = advice.ToString();
+        else
+        {
+            foreach (var moveInfo in result.TopMoves)
+            {
+                string pvString = moveInfo.Move; 
+                string displayVariation = ConvertPVToDisplayString(fen, pvString);
+                
+                string firstMoveStr = pvString.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+                string explanation = _coachEngine.GetMoveExplanation(_board, firstMoveStr);
+
+                StackPanel rowPanel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 5, 0, 0) };
+                
+                Border evalBorder = new Border {
+                    Background = Brushes.White,
+                    CornerRadius = new CornerRadius(3),
+                    Padding = new Thickness(5, 2, 5, 2),
+                    Margin = new Thickness(0, 0, 10, 0),
+                    BorderBrush = Brushes.LightGray,
+                    BorderThickness = new Thickness(1),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                
+                string evalText = FormatEvalBox(moveInfo.Evaluation);
+                evalBorder.Child = new TextBlock { Text = evalText, FontWeight = FontWeights.Bold, Foreground = Brushes.Black };
+
+                rowPanel.Children.Add(evalBorder);
+
+                TextBlock variationText = new TextBlock { 
+                    Text = displayVariation, 
+                    Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2c3e50")),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontFamily = new FontFamily("Segoe UI Symbol"), // Hỗ trợ chess icons
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxWidth = 250,
+                    FontSize = 14
+                };
+                rowPanel.Children.Add(variationText);
+
+                TextBlock explanationText = new TextBlock {
+                    Text = explanation,
+                    Foreground = Brushes.Gray,
+                    FontStyle = FontStyles.Italic,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 15)
+                };
+
+                CoachAdvicePanel.Children.Add(rowPanel);
+                CoachAdvicePanel.Children.Add(explanationText);
+            }
+        }
 
         // Tự động đi quân Đen
         if (!_board.IsWhiteToMove && result.TopMoves.Count > 0)
@@ -262,20 +389,19 @@ public partial class MainWindow : Window
                 string blackIntent = _coachEngine.GetMoveExplanation(_board, bestMoveStr);
                 TxtBlackIntent.Text = $"Nước đi: {bestMoveStr}\nÝ đồ: {blackIntent}";
 
-                _board.MakeMove(botMove);
-                UpdateBoardVisuals();
+                AnimateAndMakeMove(botMove, () => {
+                    // Đảm bảo xóa highlight (nếu có lỗi logic giao diện trước đó)
+                    if (_selectedButton != null && _originalBackground != null)
+                    {
+                        _selectedButton.Background = _originalBackground;
+                        _selectedSquare = null;
+                        _selectedButton = null;
+                        _originalBackground = null;
+                    }
 
-                // Đảm bảo xóa highlight (nếu có lỗi logic giao diện trước đó)
-                if (_selectedButton != null && _originalBackground != null)
-                {
-                    _selectedButton.Background = _originalBackground;
-                    _selectedSquare = null;
-                    _selectedButton = null;
-                    _originalBackground = null;
-                }
-
-                // Phân tích lại cho lượt của Trắng
-                AnalyzeCurrentPosition();
+                    // Phân tích lại cho lượt của Trắng
+                    AnalyzeCurrentPosition();
+                });
             }
         }
     }
@@ -432,6 +558,132 @@ public partial class MainWindow : Window
             }
             catch {}
         }
+
+        // Vẽ Valid Move Hints
+        foreach (var hintSq in _currentLegalMoveHints)
+        {
+            bool hasEnemy = !_board.GetPiece(hintSq).IsNull && _board.GetPiece(hintSq).IsWhite != _board.IsWhiteToMove;
+            if (hasEnemy)
+            {
+                Ellipse ring = new Ellipse { Width = cellWidth, Height = cellHeight, Stroke = Brushes.Gray, StrokeThickness = 4, Opacity = 0.5 };
+                Canvas.SetLeft(ring, hintSq.File * cellWidth);
+                Canvas.SetTop(ring, (7 - hintSq.Rank) * cellHeight);
+                OverlayCanvas.Children.Add(ring);
+            }
+            else
+            {
+                Ellipse dot = new Ellipse { Width = 16, Height = 16, Fill = Brushes.Gray, Opacity = 0.5 };
+                Canvas.SetLeft(dot, hintSq.File * cellWidth + cellWidth / 2 - 8);
+                Canvas.SetTop(dot, (7 - hintSq.Rank) * cellHeight + cellHeight / 2 - 8);
+                OverlayCanvas.Children.Add(dot);
+            }
+        }
+    }
+
+    private string FormatEvalBox(string evalStr)
+    {
+        if (evalStr.StartsWith("cp "))
+        {
+            if (int.TryParse(evalStr.Replace("cp ", ""), out int cpValue))
+            {
+                if (!_board.IsWhiteToMove) cpValue = -cpValue;
+                double val = cpValue / 100.0;
+                return val > 0 ? $"+{val:F2}" : $"{val:F2}";
+            }
+        }
+        else if (evalStr.StartsWith("mate "))
+        {
+            if (int.TryParse(evalStr.Replace("mate ", ""), out int mateValue))
+            {
+                if (!_board.IsWhiteToMove) mateValue = -mateValue;
+                return $"M{mateValue}";
+            }
+        }
+        return evalStr;
+    }
+
+    private string ConvertPVToDisplayString(string startFen, string pvString)
+    {
+        if (string.IsNullOrWhiteSpace(pvString)) return "";
+        string[] moves = pvString.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Board tempBoard = Board.CreateBoardFromFEN(startFen);
+        
+        int fullMoveNumber = 1;
+        string[] fenParts = startFen.Split(' ');
+        if (fenParts.Length >= 6) int.TryParse(fenParts[5], out fullMoveNumber);
+
+        StringBuilder sb = new StringBuilder();
+        int ply = 0; 
+
+        foreach (string mStr in moves)
+        {
+            if (ply >= 10) { sb.Append("..."); break; } // limit to 10 half-moves
+
+            try
+            {
+                Move m = new Move(mStr, tempBoard);
+                if (m.IsNull) break;
+
+                bool isWhite = tempBoard.IsWhiteToMove;
+
+                if (isWhite)
+                {
+                    sb.Append($"{fullMoveNumber}. ");
+                }
+                else if (ply == 0)
+                {
+                    sb.Append($"{fullMoveNumber}... ");
+                }
+
+                Piece piece = tempBoard.GetPiece(m.StartSquare);
+                string pieceIcon = "";
+                if (piece.PieceType != PieceType.Pawn)
+                {
+                    pieceIcon = piece.PieceType switch {
+                        PieceType.Knight => isWhite ? "♘" : "♞",
+                        PieceType.Bishop => isWhite ? "♗" : "♝",
+                        PieceType.Rook => isWhite ? "♖" : "♜",
+                        PieceType.Queen => isWhite ? "♕" : "♛",
+                        PieceType.King => isWhite ? "♔" : "♚",
+                        _ => ""
+                    };
+                }
+
+                string targetSq = ((char)('a' + m.TargetSquare.File)).ToString() + (m.TargetSquare.Rank + 1).ToString();
+                bool isCapture = !tempBoard.GetPiece(m.TargetSquare).IsNull || (piece.PieceType == PieceType.Pawn && m.IsEnPassant);
+                
+                if (piece.PieceType == PieceType.Pawn && isCapture)
+                {
+                    char fileChar = (char)('a' + m.StartSquare.File);
+                    sb.Append($"{fileChar}x{targetSq} ");
+                }
+                else if (isCapture)
+                {
+                    sb.Append($"{pieceIcon}x{targetSq} ");
+                }
+                else
+                {
+                    sb.Append($"{pieceIcon}{targetSq} ");
+                }
+
+                if (m.IsPromotion) {
+                    string promo = m.PromotionPieceType switch {
+                        PieceType.Queen => isWhite ? "♕" : "♛",
+                        PieceType.Rook => isWhite ? "♖" : "♜",
+                        PieceType.Bishop => isWhite ? "♗" : "♝",
+                        PieceType.Knight => isWhite ? "♘" : "♞",
+                        _ => ""
+                    };
+                    sb.Append($"={promo} ");
+                }
+
+                tempBoard.MakeMove(m);
+                ply++;
+                if (!isWhite) fullMoveNumber++; 
+            }
+            catch { break; }
+        }
+        return sb.ToString().Trim();
     }
 
     private void DrawArrow(Point start, Point end, Brush brush, double thickness)

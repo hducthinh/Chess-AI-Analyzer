@@ -133,8 +133,8 @@ namespace ChessAnalyzer
                 string evaluation = string.Empty;
                 var topMovesDict = new Dictionary<int, MoveInfo>();
 
-                // Pattern bóc tách thông tin multipv, score và pv (nước đi đầu tiên trong variation)
-                var infoRegex = new Regex(@"multipv\s+(\d+).*?score\s+(cp\s+-?\d+|mate\s+-?\d+).*?pv\s+([a-h][1-8][a-h][1-8][qrbn]?)");
+                // Pattern bóc tách multipv, score và toàn bộ variation (pv)
+                var infoRegex = new Regex(@"multipv\s+(\d+).*?score\s+(cp\s+-?\d+|mate\s+-?\d+).*?pv\s+(.*)");
                 
                 // Pattern bóc tách bestmove (vd: bestmove d1c1 hoặc bestmove e7e8q)
                 var bestMoveRegex = new Regex(@"bestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)");
